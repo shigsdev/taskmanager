@@ -1142,6 +1142,8 @@ The script preserves operator-added prose across re-renders. -->
 | `tech-debt/dependency-drift/pip-dep-cryptography-stuck-at-48.0.1-latest-is-49.0.0-1-major-version-s-behind` | pip dep 'cryptography' stuck at 48.0.1 — latest is 49.0.0 (1 major version(s) behind) | 2026-06-27 | 2026-07-14 | 🟢 auto-detected resolved 2026-07-14 |
 <!-- audit-row: tech-debt/dependency-drift/pip-dep-cryptography-stuck-at-49.0.0-latest-is-50.0.0-1-major-version-s-behind -->
 | `tech-debt/dependency-drift/pip-dep-cryptography-stuck-at-49.0.0-latest-is-50.0.0-1-major-version-s-behind` | pip dep 'cryptography' stuck at 49.0.0 — latest is 50.0.0 (1 major version(s) behind) | 2026-08-01 | 2026-08-01 | 🟢 auto-detected resolved 2026-08-08 |
+<!-- audit-row: tech-debt/dependency-drift/pip-dep-cryptography-stuck-at-50.0.0-latest-is-51.0.1-1-major-version-s-behind -->
+| `tech-debt/dependency-drift/pip-dep-cryptography-stuck-at-50.0.0-latest-is-51.0.1-1-major-version-s-behind` | pip dep 'cryptography' stuck at 50.0.0 — latest is 51.0.1 (1 major version(s) behind) | 2026-12-05 | 2026-12-05 |  |
 <!-- audit-row: tech-debt/dependency-drift/pip-dep-filelock-stuck-at-3.32.7-latest-is-4.0.1-1-major-version-s-behind -->
 | `tech-debt/dependency-drift/pip-dep-filelock-stuck-at-3.32.7-latest-is-4.0.1-1-major-version-s-behind` | pip dep 'filelock' stuck at 3.32.7 — latest is 4.0.1 (1 major version(s) behind) | 2026-09-19 | 2026-09-19 | 🟢 auto-detected resolved 2026-09-26 |
 <!-- audit-row: tech-debt/dependency-drift/pip-dep-gunicorn-stuck-at-22.0.0-latest-is-26.0.0-4-major-version-s-behind -->
