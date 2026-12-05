@@ -18,8 +18,8 @@
 # Usage:
 #   bash scripts/run_all_gates.sh
 #   PLAYWRIGHT_WORKERS=N bash scripts/run_all_gates.sh   # #402: N local
-#       Playwright lanes (1-8; default sized to the machine's RAM and CPUs,
-#       #521 — 8 on a 32 GB box, 4 on an 8 GB one), each its own throwaway server +
+#       Playwright lanes (1-10; default sized to the machine's RAM and CPUs,
+#       #521 — 10 on a 32 GB box, 4 on an 8 GB one), each its own throwaway server +
 #       DB copy on :5111..:5111+N-1. PLAYWRIGHT_WORKERS=1 = one server,
 #       serial (low RAM).
 #
@@ -316,19 +316,25 @@ fi
 # lanes ran Windows' 16,384-port pool out (net::ERR_ADDRESS_IN_USE). On
 # waitress 8 lanes peak at ~6.7k (41%). Watch that number before raising
 # LANE_MAX.
-# #521: 8 is the most lanes, not the default everywhere. 8 was measured on a
-# 32 GB / 32-core machine; an 8 GB Mac swapped at 8 and failed a different
-# handful of tests each run. Unset, the count comes from the machine
-# (scripts/playwright_lanes.py: 2 GB of RAM per lane, no more than the CPUs,
-# at most 8). An explicit PLAYWRIGHT_WORKERS still wins.
+# #521: the cap is the most lanes, not the default everywhere. 8 was measured
+# on a 32 GB / 32-core machine; an 8 GB Mac swapped at 8 and failed a
+# different handful of tests each run. Unset, the count comes from the
+# machine (scripts/playwright_lanes.py: 2 GB of RAM per lane, no more than
+# the CPUs, at most LANE_MAX). An explicit PLAYWRIGHT_WORKERS still wins.
+# 2026-12-05: LANE_MAX 8 -> 10 (ports :5111-:5120). On the 32 GB / 32-thread
+# Windows box, back-to-back gate runs: Playwright 3.6 min at 8 lanes vs
+# 3.3 min at 10. TIME_WAIT peaked ~10.4k (64%) at 8 and ~11.3k (69%) at 10;
+# the suite has grown since #403's ~6.7k, so re-measure before going higher.
 # Specs: docs/design/402-parallel-playwright-lanes.md, 403-keepalive-lane-servers.md.
+LANE_MAX=10
 if [ -z "${PLAYWRIGHT_WORKERS:-}" ]; then
     PLAYWRIGHT_WORKERS="$(python scripts/playwright_lanes.py 2>/dev/null || true)"
-    [[ "$PLAYWRIGHT_WORKERS" =~ ^[1-8]$ ]] || PLAYWRIGHT_WORKERS=8
+    if ! [[ "$PLAYWRIGHT_WORKERS" =~ ^[0-9]+$ ]] || [ "$PLAYWRIGHT_WORKERS" -lt 1 ] || [ "$PLAYWRIGHT_WORKERS" -gt "$LANE_MAX" ]; then
+        PLAYWRIGHT_WORKERS=8
+    fi
     printf "${YELLOW}…${NC} %s Playwright lane(s), sized to this machine (set PLAYWRIGHT_WORKERS to override)\n" "$PLAYWRIGHT_WORKERS"
 fi
 LANE_BASE_PORT=5111
-LANE_MAX=8
 LANE_PIDS=()
 
 kill_port() {

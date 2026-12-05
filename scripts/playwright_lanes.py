@@ -13,11 +13,15 @@ count is bounded by RAM and CPUs, not just the gate's ports:
   hung clicks, recordings that never started, cleanup hooks that timed out
   and leaked state into the next test on the lane.
 - No more lanes than CPUs.
-- At most ``LANE_MAX`` (ports 5111-5118, see the gate).
+- At most ``LANE_MAX`` (ports 5111-5120, see the gate). Raised 8 -> 10 on
+  2026-12-05 after a benchmark on the 32 GB / 32-thread Windows box: a full
+  local run took 3.3 min at 8 lanes, 2.7 min at 10 (all passed) and 2.3 min
+  at 12 (2 failed), with RAM never the limit.
 
-Whatever can't be measured is left out of the minimum, so a machine where
-nothing is detected keeps the old default of 8. Prints the bare number (no
-newline) and exits 0.
+Whatever can't be measured is left out of the minimum. A machine where
+nothing is detected keeps ``UNKNOWN_DEFAULT`` (8, the measured-safe count
+before the cap was raised), so only a machine that reports enough RAM and
+CPUs gets more. Prints the bare number (no newline) and exits 0.
 """
 from __future__ import annotations
 
@@ -25,12 +29,15 @@ import os
 import subprocess
 import sys
 
-LANE_MAX = 8
+LANE_MAX = 10
+UNKNOWN_DEFAULT = 8
 RAM_PER_LANE = 2 * 1024 ** 3
 
 
 def lane_count(cpus: int | None, ram_bytes: int | None) -> int:
     """Lanes for a machine with ``cpus`` CPUs and ``ram_bytes`` of RAM."""
+    if not cpus and not ram_bytes:
+        return UNKNOWN_DEFAULT
     limits = [LANE_MAX]
     if cpus:
         limits.append(cpus)
