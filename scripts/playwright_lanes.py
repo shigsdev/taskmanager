@@ -14,15 +14,19 @@ count is bounded by RAM and CPUs, not just the gate's ports:
   and leaked state into the next test on the lane.
 - No more lanes than CPUs.
 - At most ``LANE_MAX`` (12, ports 5111-5122, see the gate) — at most
-  ``WINDOWS_LANE_MAX`` (8) on Windows (#531). On a 32 GB / 12-core Mac 12
-  lanes passed 5 full gate runs of 5 (Playwright 187s -> 134s) and 16 failed
-  1 run in 6 on click timeouts (CPU-bound). Windows holds a closed loopback
-  port in TIME_WAIT for up to ~2 min, not macOS's ~30s, and 8 lanes already
-  peaked at ~6.7k of its 16,384 (#403); 12 there is unmeasured.
+  ``WINDOWS_LANE_MAX`` (10) on Windows. Windows: raised 8 -> 10 on
+  2026-12-05 after a benchmark on the 32 GB / 32-thread Windows box: a full
+  local run took 3.3 min at 8 lanes, 2.7 min at 10 (all passed) and 2.3 min
+  at 12 (2 failed), with RAM never the limit; TIME_WAIT peaked ~11.3k of its
+  16,384 at 10 (Windows holds a closed port up to ~2 min, macOS ~30s).
+  Elsewhere (#531): on a 32 GB / 12-core Mac 12 lanes passed 5 full gate
+  runs of 5 (Playwright 187s -> 134s) and 16 failed 1 run in 6 on click
+  timeouts (CPU-bound).
 
-Whatever can't be measured is left out of the minimum; a machine where
-nothing is detected keeps the old default of 8. Prints the bare number (no
-newline) and exits 0.
+Whatever can't be measured is left out of the minimum. A machine where
+nothing is detected keeps ``UNKNOWN_DEFAULT`` (8, the measured-safe count
+before the cap was raised), so only a machine that reports enough RAM and
+CPUs gets more. Prints the bare number (no newline) and exits 0.
 """
 from __future__ import annotations
 
@@ -31,8 +35,8 @@ import subprocess
 import sys
 
 LANE_MAX = 12
-WINDOWS_LANE_MAX = 8
-UNMEASURED_DEFAULT = 8
+WINDOWS_LANE_MAX = 10
+UNKNOWN_DEFAULT = 8
 RAM_PER_LANE = 2 * 1024 ** 3
 
 
@@ -46,7 +50,7 @@ def lane_max_for(platform: str) -> int:
 def lane_count(cpus: int | None, ram_bytes: int | None, lane_max: int = LANE_MAX) -> int:
     """Lanes for a machine with ``cpus`` CPUs and ``ram_bytes`` of RAM."""
     if not cpus and not ram_bytes:
-        return min(lane_max, UNMEASURED_DEFAULT)
+        return min(lane_max, UNKNOWN_DEFAULT)
     limits = [lane_max]
     if cpus:
         limits.append(cpus)
