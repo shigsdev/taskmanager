@@ -89,21 +89,25 @@ python scripts/stop_dev_bypass.py                 # canonical teardown
   `PYTEST_ADDOPTS`, use forward slashes — it is split with POSIX `shlex`,
   which eats `\` and turns the path relative, i.e. into the repo.
   Cite "all passed, <coverage>%" in commit trailers, not a raw count.
-- **Local Playwright runs in up to 10 parallel "lanes" on throwaway LOCAL
-  servers (#402/#403, was 2 in #394; cap 8 → 10 on 2026-12-05).**
+- **Local Playwright runs in up to 12 parallel "lanes" on throwaway LOCAL
+  servers (#402/#403/#531, was 2 in #394; cap 8 → 10 → 12).**
   `run_all_gates.sh` starts one dev-bypass server per lane on
-  `:5111..:5120` (lanes after the first on copies of the dev DB via
+  `:5111..:5122` (lanes after the first on copies of the dev DB via
   `scripts/clone_dev_db.py`) and tears them all down on exit — nothing on
   Railway. Each Playwright worker talks only to its own lane
   (`tests/e2e/lane.js`). Gate run 8m27s → ~3m30s at 8 lanes, ~3m20s at 10.
-  Knob: `PLAYWRIGHT_WORKERS=N` (1–10); `=1` is the old single-server serial
+  Knob: `PLAYWRIGHT_WORKERS=N` (1–12); `=1` is the old single-server serial
   run for a low-RAM machine, same tests. **Unset, the lane count is sized
   to the machine** (#521, `scripts/playwright_lanes.py`: 2 GB of RAM per
-  lane, no more than the CPUs, at most 10; a machine that reports neither
-  gets 8) — 10 on the 32 GB Windows box, 4 on the
-  8 GB Mac, where 8 lanes swapped and each run failed a different 0–7
-  tests that passed alone (hung clicks, cleanup hooks timing out and
-  leaking into the next test). The gate prints the count it picked. A
+  lane, no more than the CPUs, at most 12 — at most 10 on Windows; a
+  machine that reports neither gets 8) — 12 on the 32 GB / 12-core Mac
+  mini (Playwright 187s → 134s, #531), 10 on the 32 GB Windows box (12
+  failed 2 tests there, 2026-12-05), 4 on the 8 GB Mac, where 8 lanes
+  swapped and each run failed a different 0–7 tests that passed alone
+  (hung clicks, cleanup hooks timing out and leaking into the next test).
+  16 lanes on the Mac mini failed 1 run in 6 the same way (CPU-bound, not
+  RAM); GPU rendering flags didn't change that (#531). The gate prints the
+  count it picked. A
   random handful of fails that pass alone = check RAM/swap before the
   tests. **The lane servers must keep
   connections open**: `run_dev_bypass.py` serves the app with waitress
@@ -112,10 +116,12 @@ python scripts/stop_dev_bypass.py                 # canonical teardown
   on it, 8 lanes ran Windows out of ports (`net::ERR_ADDRESS_IN_USE` on
   random `/goals` tests, not a test bug). On waitress 8 lanes peaked at
   ~6.7k of 16,384 in #403; by 2026-12-05 the bigger suite peaks ~10.4k at
-  8 and ~11.3k at 10 — re-measure before raising the cap again. If you see
-  that error, check `netstat -ano | grep -c TIME_WAIT` before suspecting a
-  test. On a Windows box, `PYTEST_WORKERS` set to the physical-core count
-  can beat `auto` (24 vs 32 threads on the i9: ~35s vs ~43s). If any lane port is already taken
+  8 and ~11.3k at 10 on Windows — re-measure before raising its cap again.
+  12 on the Mac peak at ~5k (macOS frees a closed port after ~30s, Windows
+  after up to ~2 min). If you see that error, check `netstat -ano | grep -c
+  TIME_WAIT` before suspecting a test. On a Windows box, `PYTEST_WORKERS`
+  set to the physical-core count can beat `auto` (24 vs 32 threads on the
+  i9: ~35s vs ~43s). If any lane port is already taken
   the gate refuses to start rather than reuse an unknown process —
   including a second gate run you forgot was still going.
 - **Gates check only THIS checkout (#502).** Parallel sessions live in

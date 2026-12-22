@@ -18,8 +18,9 @@
 # Usage:
 #   bash scripts/run_all_gates.sh
 #   PLAYWRIGHT_WORKERS=N bash scripts/run_all_gates.sh   # #402: N local
-#       Playwright lanes (1-10; default sized to the machine's RAM and CPUs,
-#       #521 — 10 on a 32 GB box, 4 on an 8 GB one), each its own throwaway server +
+#       Playwright lanes (1-12; default sized to the machine's RAM and CPUs,
+#       #521/#531 — 12 on the 32 GB / 12-core Mac, 10 on the 32 GB Windows
+#       box, 4 on an 8 GB Mac), each its own throwaway server +
 #       DB copy on :5111..:5111+N-1. PLAYWRIGHT_WORKERS=1 = one server,
 #       serial (low RAM).
 #
@@ -320,13 +321,18 @@ fi
 # on a 32 GB / 32-core machine; an 8 GB Mac swapped at 8 and failed a
 # different handful of tests each run. Unset, the count comes from the
 # machine (scripts/playwright_lanes.py: 2 GB of RAM per lane, no more than
-# the CPUs, at most LANE_MAX). An explicit PLAYWRIGHT_WORKERS still wins.
-# 2026-12-05: LANE_MAX 8 -> 10 (ports :5111-:5120). On the 32 GB / 32-thread
-# Windows box, back-to-back gate runs: Playwright 3.6 min at 8 lanes vs
-# 3.3 min at 10. TIME_WAIT peaked ~10.4k (64%) at 8 and ~11.3k (69%) at 10;
+# the CPUs, at most LANE_MAX — at most 10 on Windows). An explicit
+# PLAYWRIGHT_WORKERS still wins.
+# 2026-12-05: Windows 8 -> 10. On the 32 GB / 32-thread Windows box,
+# back-to-back gate runs: Playwright 3.6 min at 8 lanes vs 3.3 min at 10
+# (12 failed 2). TIME_WAIT peaked ~10.4k (64%) at 8 and ~11.3k (69%) at 10;
 # the suite has grown since #403's ~6.7k, so re-measure before going higher.
+# #531: LANE_MAX 12 (ports :5111-:5122) off Windows. A 32 GB / 12-core Mac
+# passed 5 of 5 full runs at 12 (Playwright 187s -> 134s, TIME_WAIT peak
+# ~5k; macOS frees a port after ~30s); 16 failed 1 in 6 on click timeouts,
+# CPU-bound.
 # Specs: docs/design/402-parallel-playwright-lanes.md, 403-keepalive-lane-servers.md.
-LANE_MAX=10
+LANE_MAX=12
 if [ -z "${PLAYWRIGHT_WORKERS:-}" ]; then
     PLAYWRIGHT_WORKERS="$(python scripts/playwright_lanes.py 2>/dev/null || true)"
     if ! [[ "$PLAYWRIGHT_WORKERS" =~ ^[0-9]+$ ]] || [ "$PLAYWRIGHT_WORKERS" -lt 1 ] || [ "$PLAYWRIGHT_WORKERS" -gt "$LANE_MAX" ]; then
