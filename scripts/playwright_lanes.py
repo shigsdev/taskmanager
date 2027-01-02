@@ -13,10 +13,15 @@ count is bounded by RAM and CPUs, not just the gate's ports:
   hung clicks, recordings that never started, cleanup hooks that timed out
   and leaked state into the next test on the lane.
 - No more lanes than CPUs.
-- At most ``LANE_MAX`` (ports 5111-5120, see the gate). Raised 8 -> 10 on
+- At most ``LANE_MAX`` (12, ports 5111-5122, see the gate) — at most
+  ``WINDOWS_LANE_MAX`` (10) on Windows. Windows: raised 8 -> 10 on
   2026-12-05 after a benchmark on the 32 GB / 32-thread Windows box: a full
   local run took 3.3 min at 8 lanes, 2.7 min at 10 (all passed) and 2.3 min
-  at 12 (2 failed), with RAM never the limit.
+  at 12 (2 failed), with RAM never the limit; TIME_WAIT peaked ~11.3k of its
+  16,384 at 10 (Windows holds a closed port up to ~2 min, macOS ~30s).
+  Elsewhere (#531): on a 32 GB / 12-core Mac 12 lanes passed 5 full gate
+  runs of 5 (Playwright 187s -> 134s) and 16 failed 1 run in 6 on click
+  timeouts (CPU-bound).
 
 Whatever can't be measured is left out of the minimum. A machine where
 nothing is detected keeps ``UNKNOWN_DEFAULT`` (8, the measured-safe count
@@ -29,16 +34,24 @@ import os
 import subprocess
 import sys
 
-LANE_MAX = 10
+LANE_MAX = 12
+WINDOWS_LANE_MAX = 10
 UNKNOWN_DEFAULT = 8
 RAM_PER_LANE = 2 * 1024 ** 3
 
 
-def lane_count(cpus: int | None, ram_bytes: int | None) -> int:
+def lane_max_for(platform: str) -> int:
+    """The most lanes on ``platform`` (a ``sys.platform`` value)."""
+    if platform in ("win32", "cygwin", "msys"):
+        return WINDOWS_LANE_MAX
+    return LANE_MAX
+
+
+def lane_count(cpus: int | None, ram_bytes: int | None, lane_max: int = LANE_MAX) -> int:
     """Lanes for a machine with ``cpus`` CPUs and ``ram_bytes`` of RAM."""
     if not cpus and not ram_bytes:
-        return UNKNOWN_DEFAULT
-    limits = [LANE_MAX]
+        return min(lane_max, UNKNOWN_DEFAULT)
+    limits = [lane_max]
     if cpus:
         limits.append(cpus)
     if ram_bytes:
@@ -83,7 +96,8 @@ def total_ram_bytes() -> int | None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    sys.stdout.write(str(lane_count(os.cpu_count(), total_ram_bytes())))
+    sys.stdout.write(str(lane_count(os.cpu_count(), total_ram_bytes(),
+                                    lane_max_for(sys.platform))))
     return 0
 
 
