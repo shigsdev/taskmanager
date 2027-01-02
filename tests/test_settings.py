@@ -1,10 +1,14 @@
 """Integration tests for the settings page (Step 18).
 
-The settings page is a read-only dashboard that shows:
+Covers ``settings_service`` and its three read endpoints, plus the page's
+markup:
 - App statistics (task/goal/recurring counts)
 - External service configuration status (never reveals keys)
-- Import history from the audit log
-- Digest preview and send actions
+- Import history from the audit log, with what Undo / Restore needs
+
+The page's other cards are tested with their own features: the Siri voice
+token in test_voice_token_settings.py, Undo itself in test_recycle_bin.py,
+the slot count in test_weekly_focus.py, the digest in test_digest*.py.
 
 Key testing concepts:
 - **Security** — API key values are never exposed, only boolean status
@@ -12,6 +16,11 @@ Key testing concepts:
 - **Import history** — entries from ImportLog are returned newest first
 """
 from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime, timedelta
+
+import pytest
 
 import auth
 from models import (
@@ -28,20 +37,45 @@ from models import (
     db,
 )
 
+# --- Access --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("path", ["status", "stats", "imports"])
+def test_api_needs_a_sign_in(client, monkeypatch, path):
+    """Only the page's redirect was tested; the JSON behind it says what is
+    configured and what was imported."""
+    monkeypatch.setattr(auth, "get_current_user_email", lambda: None)
+    assert client.get(f"/api/settings/{path}").status_code == 401
+
+
 # --- Service status -----------------------------------------------------------
 
 
 class TestServiceStatus:
     """Verify GET /api/settings/status returns config status."""
 
-    def test_returns_status(self, authed_client):
+    def test_returns_only_booleans_for_the_known_services(self, authed_client):
+        """The exact key set static/settings.js labels. Every value a bool is
+        the real "never reveals a key" guard: a string can't slip in."""
         resp = authed_client.get("/api/settings/status")
         assert resp.status_code == 200
         body = resp.get_json()
-        assert "google_oauth" in body
-        assert "google_vision" in body
-        assert "anthropic" in body
-        assert "email" in body
+        assert set(body) == {
+            "google_oauth", "google_vision", "anthropic",
+            "email", "digest_email", "digest_from",
+        }
+        assert all(isinstance(v, bool) for v in body.values())
+
+    @pytest.mark.parametrize("missing", ["SMTP_USERNAME", "SMTP_PASSWORD"])
+    def test_half_an_smtp_login_is_not_configured(
+        self, authed_client, monkeypatch, missing,
+    ):
+        monkeypatch.delenv("BREVO_API_KEY", raising=False)
+        monkeypatch.setenv("SMTP_USERNAME", "sender@gmail.com")
+        monkeypatch.setenv("SMTP_PASSWORD", "fake-app-password")
+        monkeypatch.delenv(missing)
+        resp = authed_client.get("/api/settings/status")
+        assert resp.get_json()["email"] is False
 
     def test_google_oauth_shows_configured(self, authed_client, monkeypatch):
         """OAuth is set in conftest, so should show True."""
@@ -53,7 +87,8 @@ class TestServiceStatus:
         resp = authed_client.get("/api/settings/status")
         assert resp.get_json()["google_vision"] is False
 
-    def test_configured_key_shows_true(self, authed_client, monkeypatch):
+    def test_smtp_login_counts_as_email(self, authed_client, monkeypatch):
+        monkeypatch.delenv("BREVO_API_KEY", raising=False)
         monkeypatch.setenv("SMTP_USERNAME", "sender@gmail.com")
         monkeypatch.setenv("SMTP_PASSWORD", "fake-app-password")
         resp = authed_client.get("/api/settings/status")
@@ -148,13 +183,16 @@ class TestAppStats:
         resp = authed_client.get("/api/settings/stats")
         assert resp.get_json()["total_goals"] == 1
 
-    def test_counts_recurring(self, authed_client, app):
+    def test_counts_running_recurring_only(self, authed_client, app):
+        """A paused template (#363) stays on /recurring but isn't counted."""
         with app.app_context():
-            db.session.add(RecurringTask(
-                title="Daily task",
-                frequency=RecurringFrequency.DAILY,
-                type=TaskType.PERSONAL,
-            ))
+            for title, active in (("Daily task", True), ("Paused", False)):
+                db.session.add(RecurringTask(
+                    title=title,
+                    frequency=RecurringFrequency.DAILY,
+                    type=TaskType.PERSONAL,
+                    is_active=active,
+                ))
             db.session.commit()
 
         resp = authed_client.get("/api/settings/stats")
@@ -200,9 +238,41 @@ class TestImportHistory:
         assert entry["task_count"] == 10
         assert "imported_at" in entry
 
-    def test_ordered_newest_first(self, authed_client, app):
-        from datetime import UTC, datetime, timedelta
+    def test_says_what_undo_and_restore_need(self, authed_client, app):
+        """batch_id + undone_at choose the row's button: none for a legacy
+        import, Undo for a live one, "in the bin" for an undone one."""
+        batch, undone = uuid.uuid4(), uuid.uuid4()
+        with app.app_context():
+            db.session.add_all([
+                ImportLog(source="legacy", task_count=1),
+                ImportLog(source="live", task_count=1, batch_id=batch),
+                ImportLog(source="undone", task_count=1, batch_id=undone,
+                          undone_at=datetime.now(UTC)),
+            ])
+            db.session.commit()
 
+        rows = {r["source"]: r
+                for r in authed_client.get("/api/settings/imports").get_json()}
+        assert (rows["legacy"]["batch_id"], rows["legacy"]["undone_at"]) == (None, None)
+        assert (rows["live"]["batch_id"], rows["live"]["undone_at"]) == (str(batch), None)
+        assert rows["undone"]["batch_id"] == str(undone)
+        assert datetime.fromisoformat(rows["undone"]["undone_at"])
+
+    def test_keeps_the_newest_50(self, authed_client, app):
+        now = datetime.now(UTC)
+        with app.app_context():
+            db.session.add_all([
+                ImportLog(source=f"n{i}", task_count=1,
+                          imported_at=now - timedelta(minutes=i))
+                for i in range(51)
+            ])
+            db.session.commit()
+
+        sources = [r["source"]
+                   for r in authed_client.get("/api/settings/imports").get_json()]
+        assert sources == [f"n{i}" for i in range(50)]
+
+    def test_ordered_newest_first(self, authed_client, app):
         with app.app_context():
             old = ImportLog(source="old", task_count=1)
             old.imported_at = datetime.now(UTC) - timedelta(days=1)
@@ -253,14 +323,22 @@ class TestSettingsPageView:
         assert 'id="settingsImports"' in html
         assert 'id="settingsImportTable"' in html
 
+    def test_has_the_cards_added_since(self, client, monkeypatch):
+        """Focus slot count, Siri voice token (#499), the Recycle Bin count."""
+        monkeypatch.setattr(auth, "get_current_user_email", lambda: "me@example.com")
+        html = client.get("/settings").data.decode()
+        assert 'id="settingsWeeklyFocusSlotCount"' in html
+        assert 'id="settingsVoiceToken"' in html
+        assert 'id="settingsBinCount"' in html
+
     def test_has_quick_links(self, client, monkeypatch):
         monkeypatch.setattr(auth, "get_current_user_email", lambda: "me@example.com")
         html = client.get("/settings").data.decode()
         assert 'id="settingsLinks"' in html
-        assert "/review" in html
-        assert "/scan" in html
-        assert "/import" in html
-        assert "/print" in html
+        # Inside the section: the nav links to some of these on every page.
+        links = html[html.index('id="settingsLinks"'):].split("</section>")[0]
+        for path in ("/review", "/scan", "/import", "/print"):
+            assert f'href="{path}"' in links
 
     def test_loads_settings_js(self, client, monkeypatch):
         monkeypatch.setattr(auth, "get_current_user_email", lambda: "me@example.com")
@@ -271,19 +349,3 @@ class TestSettingsPageView:
         monkeypatch.setattr(auth, "get_current_user_email", lambda: None)
         resp = client.get("/settings")
         assert resp.status_code == 302
-
-
-# --- Blueprint registration --------------------------------------------------
-
-
-class TestSettingsBlueprint:
-    """Verify the settings_api blueprint is registered."""
-
-    def test_blueprint_registered(self, app):
-        assert "settings_api" in app.blueprints
-
-    def test_routes_exist(self, app):
-        rules = [r.rule for r in app.url_map.iter_rules()]
-        assert "/api/settings/status" in rules
-        assert "/api/settings/stats" in rules
-        assert "/api/settings/imports" in rules

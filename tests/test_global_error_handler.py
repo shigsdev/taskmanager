@@ -8,6 +8,64 @@ psycopg `InvalidTextRepresentation` had no JSON shape.
 """
 from __future__ import annotations
 
+import uuid
+
+import pytest
+
+# --- Request id (the correlation token) ------------------------------------
+
+
+@pytest.fixture
+def stamped(app):
+    """The app with the real request-id hook. ``configure_logging`` adds it
+    everywhere except under TESTING, so without this every ``request_id``
+    here is "" and a test can't tell a working lookup from a broken one."""
+    from logging_service import _before_request
+
+    app.before_request(_before_request)
+    return app
+
+
+class TestRequestIdReachesTheUser:
+    """The id in an error must be the one on its ``app_logs`` rows. It was
+    always "" in prod: the hook stamps ``flask.g`` and the handler read
+    ``request``. The old tests only asked for "a string", so "" passed."""
+
+    def test_uncaught_error_carries_the_stamped_id(self, stamped, authed_client):
+        @stamped.route("/api/_test/rid")
+        def _boom():
+            raise ValueError("test")
+
+        body = authed_client.get(
+            "/api/_test/rid", headers={"X-Request-ID": "abc-123"},
+        ).get_json()
+        assert body["request_id"] == "abc-123"
+
+    def test_database_error_message_names_the_id(self, stamped, authed_client):
+        from sqlalchemy.exc import IntegrityError
+
+        @stamped.route("/api/_test/rid-db")
+        def _db():
+            raise IntegrityError("INSERT ...", {}, Exception("uq_secret_name"))
+
+        resp = authed_client.get(
+            "/api/_test/rid-db", headers={"X-Request-ID": "abc-123"},
+        )
+        body = resp.get_json()
+        assert resp.status_code == 422
+        assert "(request_id: abc-123)" in body["error"]
+        assert body["request_id"] == "abc-123"
+        assert "uq_secret_name" not in resp.get_data(as_text=True)
+
+    def test_framework_404_gets_a_fresh_uuid(self, stamped, client):
+        body = client.get("/api/no-such-endpoint").get_json()
+        assert str(uuid.UUID(body["request_id"])) == body["request_id"]
+
+    def test_no_hook_still_answers(self, client):
+        """Logging off (TESTING / APP_LOG_DISABLE): blank, never a crash."""
+        assert client.get("/api/no-such-endpoint").get_json()["request_id"] == ""
+
+
 # --- HTTPException handler --------------------------------------------------
 
 
@@ -33,6 +91,11 @@ class TestHTTPExceptionHandler:
         # Default Flask 404 is HTML; we know it because content-type
         # isn't application/json
         assert "json" not in (resp.content_type or "").lower()
+
+    def test_wrong_method_on_api_is_a_json_405(self, authed_client):
+        resp = authed_client.delete("/api/settings/status")
+        assert resp.status_code == 405
+        assert resp.get_json()["status"] == 405
 
 
 # --- Generic uncaught Exception handler ------------------------------------
@@ -118,18 +181,36 @@ class TestUncaughtExceptionHandler:
         assert "request_id" in body["error"]
         assert isinstance(body.get("request_id"), str)
 
-    def test_response_includes_request_id_when_available(self, app, authed_client):
-        """Every error response should include the request_id so the
-        user can correlate the alert with the matching app_logs row."""
-        @app.route("/api/_test/err-with-rid", methods=["GET"])
-        def _err():  # noqa: ARG001
-            raise ValueError("test")
+    def test_html_page_error_is_a_plain_500_without_the_detail(
+        self, app, authed_client,
+    ):
+        """A page (not /api/) keeps the browser's error page, and that page
+        must not carry the exception text."""
+        @app.route("/_test/page")
+        def _page():
+            raise RuntimeError("secret detail")
 
-        resp = authed_client.get("/api/_test/err-with-rid")
-        body = resp.get_json()
-        assert "request_id" in body
-        # request_id field present even if empty (never causes KeyError)
-        assert isinstance(body["request_id"], str)
+        resp = authed_client.get("/_test/page")
+        assert resp.status_code == 500
+        assert resp.mimetype == "text/html"
+        assert b"secret detail" not in resp.data
+
+    def test_message_is_one_short_line(self, app, authed_client):
+        @app.route("/api/_test/long")
+        def _long():
+            raise RuntimeError("x" * 500 + "\nsecond line")
+
+        error = authed_client.get("/api/_test/long").get_json()["error"]
+        assert error == "Server error: " + "x" * 200
+
+    def test_blank_exception_names_its_type(self, app, authed_client):
+        """str(e) == "" was the original #52 symptom: a blank alert."""
+        @app.route("/api/_test/blank")
+        def _blank():
+            raise KeyError
+
+        error = authed_client.get("/api/_test/blank").get_json()["error"]
+        assert error == "Server error (KeyError)"
 
 
 # --- Digest service refactor (raises instead of swallows) ------------------
@@ -137,8 +218,8 @@ class TestUncaughtExceptionHandler:
 
 class TestDigestSmtpErrorPropagation:
     """digest_service.send_digest() previously caught Exception → False,
-    killing all send-error context (the user saw the hardcoded
-    "check SENDGRID_API_KEY" message regardless). Now it raises
+    killing all send-error context (the user saw one hardcoded message
+    regardless; that was the retired SendGrid path). Now it raises
     EgressError from the SMTP sender, which the global handler shapes
     into a 502 JSON response. ADR-031, ADR-035."""
 

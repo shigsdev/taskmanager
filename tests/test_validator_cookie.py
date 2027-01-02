@@ -155,7 +155,8 @@ def test_auth_status_rejects_tampered_validator_cookie(app, client):
     token = validator_cookie.mint(
         app.config["SECRET_KEY"], app.config["AUTHORIZED_EMAIL"], days=90
     )
-    tampered = token[:-2] + "xx"
+    head, sig = token.rsplit(".", 1)  # not the last char: see test_mcp_token
+    tampered = f"{head}.{'A' if sig[0] != 'A' else 'B'}{sig[1:]}"
     client.set_cookie(key=validator_cookie.COOKIE_NAME, value=tampered)
     resp = client.get("/api/auth/status")
     assert resp.status_code == 401
