@@ -30,7 +30,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
-from flask import jsonify, request
+from flask import g, jsonify, request
 from werkzeug.exceptions import HTTPException
 
 if TYPE_CHECKING:
@@ -40,11 +40,11 @@ logger = logging.getLogger(__name__)
 
 
 def _request_id() -> str:
-    """Pull the request_id stamped by logging_service onto the request
-    context. Used as a correlation token in error responses so the user
-    can find the matching server log row."""
+    """The request_id logging_service stamps on ``flask.g`` — the one on
+    this request's ``app_logs`` rows, so the user can find them. (It was
+    read from ``request``, where nothing sets it: always blank.)"""
     try:
-        return getattr(request, "request_id", "") or ""
+        return getattr(g, "request_id", "") or ""
     except RuntimeError:
         # No active request context (shouldn't happen in handlers).
         return ""

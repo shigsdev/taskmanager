@@ -5,8 +5,12 @@ Covers:
   - service: slot-count validation + clamp
   - API: GET / PATCH / DELETE / settings round-trip
   - API: auth required (no session = 401)
-  - service: AI plan_for_focus validation (mocked Claude — drop bad
-    rows, accept good ones, never invent IDs)
+  - service: AI plan_for_focus / plan_for_all_focus validation (mocked
+    Claude — drop bad rows, accept good ones, never invent IDs)
+  - what the planner is told: week window, linked goal, parents only
+
+A bad reply as a whole (empty, refused, cut off) is test_claude_reply_513.py;
+archived goals in the prompt is test_planner_context_436.py.
 """
 from __future__ import annotations
 
@@ -602,3 +606,179 @@ class TestWeekOffsetNextWeek:
         body = resp.get_json()
         assert body["week_offset"] == 1
         assert body["slots"][0]["text"] == "planning ahead"
+
+
+# --- What the planner is told and hands back ---------------------------------
+
+
+def _fake_claude(monkeypatch, changes):
+    """Answer every plan with ``changes``; returns the prompts it was sent."""
+    prompts: list[str] = []
+
+    def fake_post(api_key, prompt, max_tokens):
+        prompts.append(prompt)
+        return {"content": [{"text": json.dumps({"changes": changes})}]}
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+    monkeypatch.setattr(weekly_focus_service, "_post_to_claude", fake_post)
+    return prompts
+
+
+BOTH_PLANS = pytest.mark.parametrize(
+    "url", ["/api/weekly-focus/1/plan", "/api/weekly-focus/plan-all"],
+)
+
+
+class TestPlanRoutes:
+    @BOTH_PLANS
+    def test_linked_goal_reaches_the_prompt(self, app, authed_client, monkeypatch, url):
+        with app.app_context():
+            goal = Goal(title="Q2 OKRs", category=GoalCategory.WORK,
+                        priority=GoalPriority.MUST)
+            db.session.add(goal)
+            db.session.commit()
+            goal_id = str(goal.id)
+        authed_client.patch(
+            "/api/weekly-focus/1", json={"text": "Ship it", "goal_id": goal_id})
+        prompts = _fake_claude(monkeypatch, [])
+        assert authed_client.post(url).status_code == 200
+        said = prompts[0].split("CONTEXT")[0]  # before the list of every goal
+        assert "in service of" in said
+        assert "Q2 OKRs" in said
+
+    @BOTH_PLANS
+    def test_only_open_parent_tasks_are_offered(self, app, authed_client, monkeypatch, url):
+        with app.app_context():
+            parent = Task(title="Parent", type=TaskType.WORK, tier=Tier.TODAY)
+            db.session.add(parent)
+            db.session.flush()
+            db.session.add_all([
+                Task(title="A subtask", type=TaskType.WORK, tier=Tier.TODAY,
+                     parent_id=parent.id),
+                Task(title="Done one", type=TaskType.WORK, tier=Tier.TODAY,
+                     status=TaskStatus.ARCHIVED),
+            ])
+            db.session.commit()
+        authed_client.patch("/api/weekly-focus/1", json={"text": "Ship it"})
+        prompts = _fake_claude(monkeypatch, [])
+        authed_client.post(url)
+        assert "Parent (tier=today" in prompts[0]
+        assert "A subtask" not in prompts[0]
+        assert "Done one" not in prompts[0]
+
+    @BOTH_PLANS
+    def test_planning_changes_nothing(self, app, authed_client, monkeypatch, url):
+        """Only the review's Apply writes, through the task API."""
+        with app.app_context():
+            task = Task(title="Stay put", type=TaskType.WORK, tier=Tier.BACKLOG)
+            db.session.add(task)
+            db.session.commit()
+            task_id = task.id
+        authed_client.patch("/api/weekly-focus/1", json={"text": "Ship it"})
+        _fake_claude(monkeypatch, [
+            {"action": "promote_today", "task_id": str(task_id), "reason": "r"},
+            {"action": "create_new", "title": "New", "suggested_tier": "today"},
+        ])
+        assert len(authed_client.post(url).get_json()["changes"]) == 2
+        with app.app_context():
+            assert db.session.get(Task, task_id).tier == Tier.BACKLOG
+            assert db.session.query(Task).count() == 1
+
+    @BOTH_PLANS
+    @pytest.mark.parametrize("odd", [["today"], {"a": 1}, None, 5])
+    def test_odd_tier_or_type_falls_back(self, authed_client, monkeypatch, url, odd):
+        """A list or object there was a 500 ("unhashable type")."""
+        authed_client.patch("/api/weekly-focus/1", json={"text": "Ship it"})
+        _fake_claude(monkeypatch, [{
+            "action": "create_new", "title": "New",
+            "suggested_tier": odd, "type": odd, "due_date": odd, "reason": odd,
+        }])
+        resp = authed_client.post(url)
+        assert resp.status_code == 200
+        assert resp.get_json()["changes"] == [{
+            "action": "create_new", "title": "New", "suggested_tier": "this_week",
+            "type": "work", "due_date": None, "reason": "",
+        }]
+
+    @BOTH_PLANS
+    def test_rows_it_cannot_use_are_dropped(self, authed_client, monkeypatch, url):
+        authed_client.patch("/api/weekly-focus/1", json={"text": "Ship it"})
+        _fake_claude(monkeypatch, [
+            "not a row", {"action": "delete_everything"},
+            {"action": "create_new", "title": "  "}, {"action": "create_new"},
+        ])
+        assert authed_client.post(url).get_json()["changes"] == []
+
+    def test_freezer_is_never_suggested(self, authed_client, monkeypatch):
+        authed_client.patch("/api/weekly-focus/1", json={"text": "Ship it"})
+        _fake_claude(monkeypatch, [
+            {"action": "create_new", "title": "New", "suggested_tier": "freezer"}])
+        change = authed_client.post("/api/weekly-focus/1/plan").get_json()["changes"][0]
+        assert change["suggested_tier"] == "this_week"
+
+    @pytest.mark.parametrize("url,status", [
+        ("/api/weekly-focus/1/plan?week_offset=1", 404),
+        ("/api/weekly-focus/plan-all?week_offset=1", 422),
+    ])
+    def test_empty_next_week_does_not_borrow_this_week(
+        self, authed_client, monkeypatch, url, status,
+    ):
+        authed_client.patch("/api/weekly-focus/1", json={"text": "This week's"})
+        prompts = _fake_claude(monkeypatch, [])
+        assert authed_client.post(url).status_code == status
+        assert prompts == []
+
+    def test_carried_forward_focus_is_planned(self, app, monkeypatch):
+        """The panel shows last week's text on Monday; ✨ Plan must use it."""
+        prompts = _fake_claude(monkeypatch, [])
+        today = date(2026, 5, 13)
+        with app.app_context():
+            upsert_slot(slot_order=1, text="Last week's", today=date(2026, 5, 6))
+            assert plan_for_focus(1, today=today)["focus"] == "Last week's"
+            assert plan_for_all_focus(today=today)["focuses"] == ["Last week's"]
+        assert len(prompts) == 2
+
+    @pytest.mark.parametrize("method,path", [
+        ("patch", "/1"), ("delete", "/1"), ("patch", "/settings/slot-count"),
+        ("post", "/1/plan"), ("post", "/plan-all"),
+    ])
+    def test_writes_need_a_sign_in(self, client, monkeypatch, method, path):
+        monkeypatch.setattr(auth, "get_current_user_email", lambda: None)
+        resp = getattr(client, method)(f"/api/weekly-focus{path}", json={"text": "x"})
+        assert resp.status_code == 401
+
+
+class TestFewerSlots:
+    """Settings → Weekly Focus says how many slots SHOW. After lowering it,
+    the hidden ones were still sent to ✨ Plan week."""
+
+    def _five_then_two(self, client):
+        client.patch("/api/weekly-focus/settings/slot-count", json={"slot_count": 5})
+        for i in range(1, 6):
+            client.patch(f"/api/weekly-focus/{i}", json={"text": f"focus {i}"})
+        client.patch("/api/weekly-focus/settings/slot-count", json={"slot_count": 2})
+
+    def test_hidden_slots_are_not_listed_or_planned(self, authed_client, monkeypatch):
+        self._five_then_two(authed_client)
+        prompts = _fake_claude(monkeypatch, [])
+        shown = authed_client.get("/api/weekly-focus").get_json()["slots"]
+        assert [s["text"] for s in shown] == ["focus 1", "focus 2"]
+        plan = authed_client.post("/api/weekly-focus/plan-all").get_json()
+        assert plan["focuses"] == ["focus 1", "focus 2"]
+        assert "focus 3" not in prompts[0]
+
+    def test_raising_the_count_brings_them_back(self, authed_client):
+        self._five_then_two(authed_client)
+        authed_client.patch(
+            "/api/weekly-focus/settings/slot-count", json={"slot_count": 5})
+        shown = authed_client.get("/api/weekly-focus").get_json()["slots"]
+        assert [s["text"] for s in shown] == [f"focus {i}" for i in range(1, 6)]
+
+    def test_hidden_slot_does_not_block_carry_forward(self, app):
+        with app.app_context():
+            upsert_slot(slot_order=1, text="Last week's", today=date(2026, 5, 6))
+            upsert_slot(slot_order=3, text="Hidden", today=date(2026, 5, 13))
+            set_slot_count(2)
+            shown = get_displayed_focus(today=date(2026, 5, 13))
+        assert shown["fallback_from"] == "2026-05-04"
+        assert [s["text"] for s in shown["slots"]] == ["Last week's"]

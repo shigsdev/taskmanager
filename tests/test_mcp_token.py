@@ -76,8 +76,10 @@ class TestParse:
         assert mcp_token.parse(SECRET, tok, EMAIL, revoked_jtis={"other"}) == EMAIL
 
     def test_rejects_tampered(self):
-        tok = mcp_token.mint(SECRET, EMAIL)
-        flipped = tok[:-1] + ("A" if tok[-1] != "A" else "B")
+        """Flip the signature's FIRST character. The last one carries 2 unused
+        bits, so swapping it left the same signature 1 run in 16."""
+        head, sig = mcp_token.mint(SECRET, EMAIL).rsplit(".", 1)
+        flipped = f"{head}.{'A' if sig[0] != 'A' else 'B'}{sig[1:]}"
         assert mcp_token.parse(SECRET, flipped, EMAIL) is None
 
     def test_voice_token_is_not_an_mcp_token(self):

@@ -105,6 +105,42 @@ def set_slot_count(n: int) -> int:
 # --- Read: what to display ---------------------------------------------------
 
 
+def _shown_focus_rows(
+    target_week: date, *, allow_fallback: bool,
+) -> tuple[list[WeeklyFocus], date | None]:
+    """The focus rows the panel shows for ``target_week``, in slot order,
+    and the past week they were carried forward from (None if its own).
+
+    Only slots within the current slot count: after lowering it in
+    Settings, the slots past it aren't on the panel, so they aren't
+    planned either. Their rows stay, and raising the count shows them again.
+    """
+    shown = (
+        select(WeeklyFocus)
+        .where(WeeklyFocus.is_active.is_(True))
+        .where(WeeklyFocus.slot_order <= get_slot_count())
+        .order_by(WeeklyFocus.slot_order)
+    )
+    rows = list(db.session.scalars(
+        shown.where(WeeklyFocus.week_start_date == target_week)
+    ))
+    if rows or not allow_fallback:
+        return rows, None
+    # Most recent past week with something to show.
+    newest = db.session.scalar(
+        shown.where(WeeklyFocus.week_start_date < target_week)
+        .order_by(None)
+        .order_by(WeeklyFocus.week_start_date.desc())
+        .limit(1)
+    )
+    if newest is None:
+        return [], None
+    past_week = newest.week_start_date
+    return list(db.session.scalars(
+        shown.where(WeeklyFocus.week_start_date == past_week)
+    )), past_week
+
+
 def get_displayed_focus(
     today: date | None = None, week_offset: int = 0,
 ) -> dict:
@@ -131,7 +167,8 @@ def get_displayed_focus(
            with current-week's text). The fallback_from field stays
            None.
 
-    Soft-deleted rows (``is_active=False``) are excluded.
+    Soft-deleted rows (``is_active=False``) and slots past the current
+    slot count are excluded.
 
     Returns:
         ``{"slot_count": int, "week_start_date": ISO, "fallback_from":
@@ -142,34 +179,13 @@ def get_displayed_focus(
     today = today or local_today_date()
     target_week = monday_of(today) + timedelta(days=7 * week_offset)
 
-    rows = list(db.session.scalars(
-        select(WeeklyFocus)
-        .where(WeeklyFocus.week_start_date == target_week)
-        .where(WeeklyFocus.is_active.is_(True))
-        .order_by(WeeklyFocus.slot_order)
-    ))
-    fallback_from: date | None = None
     # Carry-forward fallback ONLY for the current-week view. Future
     # weeks (offset > 0) start blank — we don't want to silently seed
     # next week with this week's focus and trick the user into
     # thinking they already planned ahead.
-    if not rows and week_offset == 0:
-        # Most recent past week.
-        most_recent = db.session.scalar(
-            select(WeeklyFocus.week_start_date)
-            .where(WeeklyFocus.week_start_date < target_week)
-            .where(WeeklyFocus.is_active.is_(True))
-            .order_by(WeeklyFocus.week_start_date.desc())
-            .limit(1)
-        )
-        if most_recent:
-            rows = list(db.session.scalars(
-                select(WeeklyFocus)
-                .where(WeeklyFocus.week_start_date == most_recent)
-                .where(WeeklyFocus.is_active.is_(True))
-                .order_by(WeeklyFocus.slot_order)
-            ))
-            fallback_from = most_recent
+    rows, fallback_from = _shown_focus_rows(
+        target_week, allow_fallback=(week_offset == 0),
+    )
 
     # Resolve goal titles in one query rather than N+1.
     goal_ids = [r.goal_id for r in rows if r.goal_id]
@@ -631,11 +647,13 @@ def _validate_change(
         if not isinstance(title, str) or not title.strip():
             return None
         title = title.strip()[:200]
+        # isinstance first: a list or object can't be looked up in a set.
         tier = raw.get("suggested_tier")
-        if tier not in _VALID_TIERS_FOR_PLAN or tier == Tier.FREEZER.value:
+        if (not isinstance(tier, str) or tier not in _VALID_TIERS_FOR_PLAN
+                or tier == Tier.FREEZER.value):
             tier = Tier.THIS_WEEK.value
         type_ = raw.get("type")
-        if type_ not in _VALID_TYPES:
+        if not isinstance(type_, str) or type_ not in _VALID_TYPES:
             type_ = TaskType.WORK.value
         due = raw.get("due_date")
         if due is not None and (not isinstance(due, str) or len(due) != 10):
@@ -748,40 +766,6 @@ def plan_for_focus(
     }
 
 
-def _active_focus_rows(
-    target_week: date, *, allow_fallback: bool,
-) -> list[WeeklyFocus]:
-    """Active focus rows for ``target_week`` (all slots), ordered by slot.
-
-    Mirrors the carry-forward fallback of ``get_displayed_focus`` /
-    ``plan_for_focus``: when the target week has no rows and
-    ``allow_fallback`` is set (offset 0 only), fall back to the most
-    recent past week's rows.
-    """
-    rows = list(db.session.scalars(
-        select(WeeklyFocus)
-        .where(WeeklyFocus.week_start_date == target_week)
-        .where(WeeklyFocus.is_active.is_(True))
-        .order_by(WeeklyFocus.slot_order)
-    ))
-    if not rows and allow_fallback:
-        most_recent = db.session.scalar(
-            select(WeeklyFocus.week_start_date)
-            .where(WeeklyFocus.week_start_date < target_week)
-            .where(WeeklyFocus.is_active.is_(True))
-            .order_by(WeeklyFocus.week_start_date.desc())
-            .limit(1)
-        )
-        if most_recent:
-            rows = list(db.session.scalars(
-                select(WeeklyFocus)
-                .where(WeeklyFocus.week_start_date == most_recent)
-                .where(WeeklyFocus.is_active.is_(True))
-                .order_by(WeeklyFocus.slot_order)
-            ))
-    return rows
-
-
 def _build_plan_all_prompt(
     focus_items: list[tuple[str, Goal | None]],
     tasks: list[Task], projects: list[dict], goals: list[dict],
@@ -824,10 +808,8 @@ def plan_for_all_focus(today: date | None = None, week_offset: int = 0) -> dict:
             f"week_offset must be 0 (this week) or 1 (next week); got {week_offset}"
         )
     target_week = monday_of(today) + timedelta(days=7 * week_offset)
-    rows = [
-        r for r in _active_focus_rows(target_week, allow_fallback=(week_offset == 0))
-        if r.text and r.text.strip()
-    ]
+    shown, _ = _shown_focus_rows(target_week, allow_fallback=(week_offset == 0))
+    rows = [r for r in shown if r.text and r.text.strip()]
     if not rows:
         raise ValueError("no active focus statements to plan")
 
